@@ -1,0 +1,109 @@
+# GlitchTip self-hosted (local test). Docs: https://glitchtip.com/documentation/install#docker-compose
+# Mirrors the upstream compose.sample.yml, plus healthchecks and an optional `tests` service (profile: test).
+
+x-environment: &default-environment
+  DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD}@postgres:5432/postgres
+  VALKEY_URL: redis://valkey:6379
+  SECRET_KEY: ${SECRET_KEY}
+  EMAIL_URL: ${EMAIL_URL}
+  GLITCHTIP_DOMAIN: ${GLITCHTIP_DOMAIN}
+  DEFAULT_FROM_EMAIL: ${DEFAULT_FROM_EMAIL}
+  ENABLE_ADMIN: ${ENABLE_ADMIN:-True}
+  ENABLE_USER_REGISTRATION: ${ENABLE_USER_REGISTRATION:-False}
+  ENABLE_OPENAPI: "False"
+  GLITCHTIP_ENABLE_MCP: "False"
+  # Span breakdown (Performance) is read from DuckDB/Parquet, so it needs both settings below
+  GLITCHTIP_ENABLE_DUCKDB: ${GLITCHTIP_ENABLE_DUCKDB:-True}
+  GLITCHTIP_COLD_STORAGE_DIR: /code/uploads/cold-storage
+
+x-depends_on: &default-depends_on
+  postgres:
+    condition: service_healthy
+  valkey:
+    condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:${POSTGRES_VERSION:-19.0}
+    container_name: glitchtip-postgres
+    restart: unless-stopped
+    command: -c max_locks_per_transaction=512
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - pg-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  valkey:
+    image: valkey/valkey:${VALKEY_VERSION:-9.2.1}
+    container_name: glitchtip-valkey
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  web:
+    image: glitchtip/glitchtip:${GLITCHTIP_VERSION:-7.0.0}
+    container_name: glitchtip-web
+    restart: unless-stopped
+    depends_on: *default-depends_on
+    ports:
+      - "${GLITCHTIP_PORT:-8000}:8000"
+    environment:
+      <<: *default-environment
+      SERVER_ROLE: all_in_one
+    volumes:
+      - uploads:/code/uploads
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/_health/', timeout=5).status == 200 else 1)"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 60s
+
+  # Test runner: `docker compose --profile test run --rm tests`
+  # Stdlib-only Python, so no image build or pip install is needed.
+  tests:
+    image: python:3.12-slim
+    container_name: glitchtip-tests
+    profiles: ["test"]
+    depends_on:
+      web:
+        condition: service_healthy
+    environment:
+      TEST_BASE_URL: http://web:8000
+      GLITCHTIP_TEST_DSN: ${GLITCHTIP_TEST_DSN:-}
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - ./tests:/tests:ro
+    working_dir: /tests
+    command: ["python", "-m", "unittest", "discover", "-v", "-s", "/tests", "-p", "test_*.py"]
+
+  # Demo Rails app that raises errors and slow requests, reporting to GlitchTip.
+  # Setup: ./scripts/create-demo-project.sh   Run: docker compose --profile demo up -d --build rails-demo
+  rails-demo:
+    build: ./rails-demo
+    image: glitchtip-rails-demo
+    container_name: glitchtip-rails-demo
+    profiles: ["demo"]
+    depends_on:
+      web:
+        condition: service_healthy
+    ports:
+      - "${RAILS_DEMO_PORT:-3000}:3000"
+    environment:
+      SENTRY_DSN: ${RAILS_DEMO_DSN:-}
+      SENTRY_ENVIRONMENT: local
+      SENTRY_TRACES_SAMPLE_RATE: "1.0"
+      # Not the GlitchTip host: the SDK skips spans for requests to its own DSN host
+      EXTERNAL_URL: http://localhost:3000/ok
+
+volumes:
+  pg-data:
+  uploads:
